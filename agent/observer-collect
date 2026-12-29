@@ -1,0 +1,905 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""observer-collect —— 只读采集本机状态并输出 JSON。
+
+安装（每台 GPU 服务器，用管理员执行）:
+    sudo install -o root -g root -m 0755 observer-collect /usr/local/bin/observer-collect
+
+调用（平台通过 observer 账号经 sudo NOPASSWD 调用）:
+    sudo -n /usr/local/bin/observer-collect              # 快速指标
+    sudo -n /usr/local/bin/observer-collect --storage    # 慢速：各用户目录占用 / 配额
+    sudo -n /usr/local/bin/observer-collect --all        # 两者都做
+
+设计约束:
+  * 只依赖 Python3 标准库，不写任何文件，不改动系统状态。
+  * 任何一段采集失败都不影响其它段落，errors 里记录原因；永远输出合法 JSON 并返回 0。
+  * 所有外部命令都带超时；--storage 的 du 走 ionice idle + nice 19，尽量不抢业务 IO。
+  * root:root 0755，由 root 拥有，observer 无法修改脚本本身。
+"""
+
+import argparse
+import errno
+import json
+import os
+import pwd
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+SCHEMA_VERSION = 2
+
+# 本地文件系统（会出现在磁盘占用面板里）
+LOCAL_FS = {
+    "ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "jfs",
+    "reiserfs", "ufs", "vfat", "ntfs", "ntfs3", "exfat",
+}
+# 网络文件系统（单独标记，统计占用时也保留）
+REMOTE_FS = {"nfs", "nfs4", "cifs", "smbfs", "glusterfs", "ceph", "lustre", "gpfs"}
+
+GPU_FIELDS = [
+    "index", "uuid", "name", "utilization.gpu", "memory.used", "memory.total",
+    "temperature.gpu", "power.draw", "power.limit", "fan.speed",
+]
+GPU_HEALTH_FIELDS = [
+    "index", "driver_version", "pstate",
+    "pcie.link.gen.current", "pcie.link.gen.max",
+    "pcie.link.width.current", "pcie.link.width.max",
+    "clocks_throttle_reasons.active",
+    "ecc.errors.uncorrected.volatile.total",
+]
+GPU_APP_FIELDS = ["gpu_uuid", "pid", "used_memory"]
+
+# 目录占用扫描的根目录。优先级：
+#   1) 环境变量 OBSERVER_STORAGE_ROOTS（冒号分隔）
+#   2) 配置文件 /etc/observer-collect.json 的 {"storage_roots": ["/home", ...]}
+#   3) 自动探测：/home + /mnt 下深度不超过 2 的本地挂载点（家目录不在 /home 的机器）
+DEFAULT_STORAGE_ROOTS = "/home"
+STORAGE_CONFIG = "/etc/observer-collect.json"
+
+
+# --------------------------------------------------------------------------- #
+# 小工具
+# --------------------------------------------------------------------------- #
+def run_cmd(cmd, timeout=15):
+    """执行命令，返回 (rc, stdout, stderr)。超时或不存在时 rc=-1。"""
+    try:
+        p = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+        return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+    except FileNotFoundError:
+        return -1, "", "not found: %s" % cmd[0]
+    except subprocess.TimeoutExpired:
+        return -1, "", "timeout after %ss: %s" % (timeout, " ".join(cmd))
+    except OSError as exc:
+        return -1, "", "oserror: %s" % exc
+
+
+def low_prio(cmd):
+    """给慢命令套上 ionice idle / nice 19，尽量不抢业务资源。"""
+    if shutil.which("ionice"):
+        cmd = ["ionice", "-c3"] + cmd
+    if shutil.which("nice"):
+        cmd = ["nice", "-n", "19"] + cmd
+    return cmd
+
+
+def to_float(text):
+    """nvidia-smi 的字段可能是 '[N/A]' / 'Not Supported' / ''。"""
+    if text is None:
+        return None
+    text = text.strip()
+    if not text or text.startswith("[") or text.lower().startswith("not supported"):
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def to_int(text):
+    v = to_float(text)
+    return int(v) if v is not None else None
+
+
+def read_file(path, default=None):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return default
+
+
+# --------------------------------------------------------------------------- #
+# 快速指标
+# --------------------------------------------------------------------------- #
+def collect_uptime():
+    raw = read_file("/proc/uptime")
+    if not raw:
+        return None
+    try:
+        return float(raw.split()[0])
+    except (ValueError, IndexError):
+        return None
+
+
+def collect_load():
+    raw = read_file("/proc/loadavg")
+    if not raw:
+        return None
+    parts = raw.split()
+    try:
+        return [float(parts[0]), float(parts[1]), float(parts[2])]
+    except (ValueError, IndexError):
+        return None
+
+
+def _cpu_times():
+    raw = read_file("/proc/stat")
+    if not raw:
+        return None
+    first = raw.splitlines()[0].split()
+    vals = []
+    for tok in first[1:9]:
+        try:
+            vals.append(int(tok))
+        except ValueError:
+            vals.append(0)
+    if len(vals) < 5:
+        return None
+    idle = vals[3] + vals[4]          # idle + iowait
+    return idle, sum(vals)
+
+
+def collect_cpu(sample_gap=0.5):
+    out = {"pct": None, "cores": None, "model": None}
+    try:
+        out["cores"] = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        raw = read_file("/proc/stat") or ""
+        out["cores"] = sum(1 for ln in raw.splitlines() if re.match(r"^cpu\d+\s", ln)) or None
+
+    info = read_file("/proc/cpuinfo") or ""
+    m = re.search(r"^model name\s*:\s*(.+)$", info, re.M)
+    if m:
+        out["model"] = m.group(1).strip()
+
+    t1 = _cpu_times()
+    if t1 is None:
+        return out
+    time.sleep(sample_gap)
+    t2 = _cpu_times()
+    if t2 is None:
+        return out
+    idle_d = t2[0] - t1[0]
+    total_d = t2[1] - t1[1]
+    if total_d > 0:
+        out["pct"] = round(100.0 * (1.0 - idle_d / total_d), 1)
+    return out
+
+
+def collect_mem():
+    raw = read_file("/proc/meminfo")
+    if not raw:
+        return None
+    fields = {}
+    for line in raw.splitlines():
+        if ":" not in line:
+            continue
+        key, _, rest = line.partition(":")
+        num = rest.strip().split(" ")[0]
+        try:
+            fields[key] = int(num) * 1024        # kB -> bytes
+        except ValueError:
+            continue
+    total = fields.get("MemTotal")
+    avail = fields.get("MemAvailable")
+    if total is None or avail is None:
+        return None
+    swap_total = fields.get("SwapTotal", 0)
+    swap_free = fields.get("SwapFree", 0)
+    return {
+        "total": total,
+        "used": max(total - avail, 0),
+        "avail": avail,
+        "swap_total": swap_total,
+        "swap_used": max(swap_total - swap_free, 0),
+    }
+
+
+def collect_disks():
+    """按挂载点返回磁盘占用；同一块设备只保留最短的挂载点（bind mount 去重）。"""
+    raw = read_file("/proc/mounts")
+    if not raw:
+        return []
+    best = {}
+    for line in raw.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        dev, mount, fstype = parts[0], parts[1], parts[2]
+        if fstype not in LOCAL_FS and fstype not in REMOTE_FS:
+            continue
+        if mount.startswith(("/proc", "/sys", "/dev", "/run")):
+            continue
+        mount = mount.encode().decode("unicode_escape") if "\\" in mount else mount
+        cur = best.get(dev)
+        if cur is None or len(mount) < len(cur[0]):
+            best[dev] = (mount, fstype)
+
+    disks = []
+    for dev, (mount, fstype) in best.items():
+        try:
+            st = os.statvfs(mount)
+        except OSError:
+            continue
+        frsize = st.f_frsize or st.f_bsize or 4096
+        total = st.f_blocks * frsize
+        if total <= 0:
+            continue
+        used = (st.f_blocks - st.f_bfree) * frsize
+        avail = st.f_bavail * frsize
+        pct = round(100.0 * used / (used + avail), 1) if (used + avail) > 0 else None
+        disks.append({
+            "dev": dev,
+            "mount": mount,
+            "fstype": fstype,
+            "remote": fstype in REMOTE_FS,
+            "total": total,
+            "used": used,
+            "avail": avail,
+            "pct": pct,
+        })
+    disks.sort(key=lambda d: d["mount"])
+    return disks
+
+
+def find_nvidia_smi():
+    path = shutil.which("nvidia-smi")
+    if path:
+        return path
+    for cand in ("/usr/bin/nvidia-smi", "/usr/local/bin/nvidia-smi", "/usr/sbin/nvidia-smi"):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def collect_gpus(errors):
+    """返回 (gpus, gpu_uuid_to_index)。无 GPU / 驱动异常时返回 ([], {})。"""
+    smi = find_nvidia_smi()
+    if not smi:
+        errors.append("nvidia-smi not found")
+        return [], {}
+
+    rc, out, err = run_cmd(
+        [smi, "--query-gpu=" + ",".join(GPU_FIELDS), "--format=csv,noheader,nounits"],
+        timeout=15,
+    )
+    if rc != 0:
+        errors.append("nvidia-smi query-gpu failed: %s" % (err.strip() or "rc=%s" % rc))
+        return [], {}
+
+    gpus = []
+    uuid_to_index = {}
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        cols = [c.strip() for c in line.split(",")]
+        if len(cols) < len(GPU_FIELDS):
+            cols += [""] * (len(GPU_FIELDS) - len(cols))
+        gpu = {
+            "index": to_int(cols[0]),
+            "uuid": cols[1] or None,
+            "name": cols[2] or None,
+            "util": to_float(cols[3]),
+            "mem_used": to_int(cols[4]) * 1024 * 1024 if to_int(cols[4]) is not None else None,
+            "mem_total": to_int(cols[5]) * 1024 * 1024 if to_int(cols[5]) is not None else None,
+            "temp": to_float(cols[6]),
+            "power": to_float(cols[7]),
+            "power_limit": to_float(cols[8]),
+            "fan": to_float(cols[9]),
+        }
+        if gpu["index"] is None:
+            gpu["index"] = len(gpus)
+        gpus.append(gpu)
+        if gpu["uuid"]:
+            uuid_to_index[gpu["uuid"]] = gpu["index"]
+
+    # 附加硬件体检字段（单独执行，即使旧驱动不支持个别列也不影响核心指标）
+    rc2, out2, _ = run_cmd(
+        [smi, "--query-gpu=" + ",".join(GPU_HEALTH_FIELDS), "--format=csv,noheader,nounits"],
+        timeout=12,
+    )
+    if rc2 == 0 and out2.strip():
+        by_idx = {g["index"]: g for g in gpus}
+        for line in out2.splitlines():
+            cols = [c.strip() for c in line.split(",")]
+            if len(cols) < len(GPU_HEALTH_FIELDS):
+                cols += [""] * (len(GPU_HEALTH_FIELDS) - len(cols))
+            idx = to_int(cols[0])
+            g = by_idx.get(idx)
+            if not g:
+                continue
+            g["driver"] = cols[1] or None
+            g["pstate"] = cols[2] or None
+            g["pcie_gen"] = to_int(cols[3])
+            g["pcie_gen_max"] = to_int(cols[4])
+            g["pcie_width"] = to_int(cols[5])
+            g["pcie_width_max"] = to_int(cols[6])
+            thr = cols[7]
+            g["throttle"] = None if (not thr or thr.startswith("[") or thr == "0x0000000000000000") else thr
+            g["ecc_uncorrected"] = to_int(cols[8])
+
+    return gpus, uuid_to_index
+
+
+def _btime():
+    raw = read_file("/proc/stat") or ""
+    m = re.search(r"^btime\s+(\d+)", raw, re.M)
+    return int(m.group(1)) if m else None
+
+
+def _proc_detail(pid):
+    """读 /proc/<pid> 拿到用户、命令行、启动时间、RSS、工作目录。"""
+    status = read_file("/proc/%d/status" % pid)
+    if status is None:
+        return None
+
+    uid = None
+    m = re.search(r"^Uid:\s+(\d+)", status, re.M)
+    if m:
+        uid = int(m.group(1))
+    user = None
+    if uid is not None:
+        try:
+            user = pwd.getpwuid(uid).pw_name
+        except KeyError:
+            user = str(uid)
+
+    cmd = None
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as fh:
+            raw = fh.read()
+        parts = [p.decode("utf-8", "replace") for p in raw.split(b"\0") if p]
+        cmd = " ".join(parts) if parts else None
+    except OSError:
+        pass
+    if not cmd:
+        m = re.search(r"^Name:\s*(.+)$", status, re.M)
+        cmd = "[%s]" % m.group(1).strip() if m else None
+
+    rss = None
+    m = re.search(r"^VmRSS:\s+(\d+)\s*kB", status, re.M)
+    if m:
+        rss = int(m.group(1)) * 1024
+
+    start_ts = None
+    stat_raw = read_file("/proc/%d/stat" % pid)
+    if stat_raw and ")" in stat_raw:
+        tail = stat_raw[stat_raw.rindex(")") + 1:].split()
+        # /proc/pid/stat 第 22 个字段是 starttime（从 1 开始计），tail[0] 是第 3 个字段
+        if len(tail) > 19:
+            try:
+                ticks = int(tail[19])
+                btime = _btime()
+                if btime is not None:
+                    start_ts = btime + ticks / float(os.sysconf("SC_CLK_TCK"))
+            except (ValueError, OSError):
+                pass
+
+    cwd = None
+    try:
+        cwd = os.readlink("/proc/%d/cwd" % pid)
+    except OSError:
+        pass
+
+    return {
+        "user": user,
+        "uid": uid,
+        "cmd": cmd,
+        "rss": rss,
+        "start_ts": start_ts,
+        "cwd": cwd,
+    }
+
+
+def collect_gpu_procs(uuid_to_index, errors):
+    smi = find_nvidia_smi()
+    if not smi:
+        return []
+    rc, out, err = run_cmd(
+        [smi, "--query-compute-apps=" + ",".join(GPU_APP_FIELDS),
+         "--format=csv,noheader,nounits"],
+        timeout=15,
+    )
+    if rc != 0:
+        errors.append("nvidia-smi query-compute-apps failed: %s" % (err.strip() or "rc=%s" % rc))
+        return []
+
+    now = time.time()
+    procs = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        cols = [c.strip() for c in line.split(",")]
+        if len(cols) < 2:
+            continue
+        uuid, pid = cols[0], to_int(cols[1])
+        if pid is None:
+            continue
+        mem = to_int(cols[2]) if len(cols) > 2 else None
+        detail = _proc_detail(pid) or {}
+        start_ts = detail.get("start_ts")
+        procs.append({
+            "pid": pid,
+            "gpu_index": uuid_to_index.get(uuid),
+            "gpu_uuid": uuid or None,
+            "mem": mem * 1024 * 1024 if mem is not None else None,
+            "user": detail.get("user"),
+            "cmd": detail.get("cmd"),
+            "rss": detail.get("rss"),
+            "cwd": detail.get("cwd"),
+            "start_ts": start_ts,
+            "etime": int(now - start_ts) if start_ts else None,
+            # 读不到 /proc/<pid> 说明开了 hidepid 或进程刚退出
+            "hidden": not bool(detail),
+        })
+    procs.sort(key=lambda p: (p["gpu_index"] if p["gpu_index"] is not None else 99, p["pid"]))
+    return procs
+
+
+def collect_users():
+    """当前登录会话（who）。拿不到就返回空列表。"""
+    rc, out, _ = run_cmd(["who"], timeout=5)
+    if rc != 0:
+        return []
+    sessions = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        sessions.append({
+            "user": parts[0],
+            "tty": parts[1],
+            "since": " ".join(parts[2:5]) if len(parts) >= 5 else None,
+            "from": parts[-1].strip("()") if parts[-1].startswith("(") else None,
+        })
+    return sessions
+
+
+def collect_health():
+    """轻量硬件体检（只读，极低开销）：CPU 温度、内存 EDAC ECC、只读文件系统、dmesg 硬件/Xid/OOM 错误。"""
+    health = {
+        "cpu_temp_max": None,
+        "edac_ce": 0,
+        "edac_ue": 0,
+        "ro_mounts": [],
+        "xid_errors": [],
+        "mce_errors": [],
+        "oom_events": 0,
+        "disk_io_errors": [],
+    }
+    # 1. CPU / 主板温度传感器
+    temps = []
+    try:
+        tz_root = "/sys/class/thermal"
+        if os.path.isdir(tz_root):
+            for name in os.listdir(tz_root):
+                if not name.startswith("thermal_zone"):
+                    continue
+                t_raw = read_file(os.path.join(tz_root, name, "temp"))
+                z_type = (read_file(os.path.join(tz_root, name, "type")) or "").strip().lower()
+                if t_raw and ("pkg" in z_type or "cpu" in z_type or "x86" in z_type or "k10" in z_type or "core" in z_type or not temps):
+                    v = to_float(t_raw)
+                    if v is not None:
+                        c = v / 1000.0 if v > 200 else v
+                        if 5.0 <= c <= 125.0:
+                            temps.append(round(c, 1))
+    except OSError:
+        pass
+    try:
+        hw_root = "/sys/class/hwmon"
+        if os.path.isdir(hw_root):
+            for hw in os.listdir(hw_root):
+                d = os.path.join(hw_root, hw)
+                hname = (read_file(os.path.join(d, "name")) or "").strip().lower()
+                if hname not in ("coretemp", "k10temp", "zenpower", "cpu_thermal"):
+                    continue
+                for fn in os.listdir(d):
+                    if re.match(r"^temp\d+_input$", fn):
+                        v = to_float(read_file(os.path.join(d, fn)))
+                        if v is not None:
+                            c = v / 1000.0 if v > 200 else v
+                            if 5.0 <= c <= 125.0:
+                                temps.append(round(c, 1))
+    except OSError:
+        pass
+    if temps:
+        health["cpu_temp_max"] = max(temps)
+
+    # 2. 内存 ECC (EDAC)
+    edac_root = "/sys/devices/system/edac/mc"
+    if os.path.isdir(edac_root):
+        try:
+            for mc in os.listdir(edac_root):
+                if not mc.startswith("mc"):
+                    continue
+                ce = to_int(read_file(os.path.join(edac_root, mc, "ce_count")))
+                ue = to_int(read_file(os.path.join(edac_root, mc, "ue_count")))
+                if ce:
+                    health["edac_ce"] += ce
+                if ue:
+                    health["edac_ue"] += ue
+        except OSError:
+            pass
+
+    # 3. 检查本地挂载点是否退化成只读 (ro)
+    for line in (read_file("/proc/mounts") or "").splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        dev, mount, fstype, opts = parts[0], parts[1], parts[2], parts[3].split(",")
+        if fstype not in LOCAL_FS:
+            continue
+        if mount.startswith(("/proc", "/sys", "/dev", "/run", "/snap", "/boot")):
+            continue
+        if "ro" in opts:
+            health["ro_mounts"].append({"dev": dev, "mount": mount, "fstype": fstype})
+
+    # 4. 内核日志中的 GPU Xid / MCE / OOM / 磁盘 I/O 错误（只扫近期 err 以上级别）
+    rc, out, _ = run_cmd(["dmesg", "-T", "--level=err,crit,alert,emerg"], timeout=5)
+    if rc == 0 and out:
+        lines = out.splitlines()[-250:]
+        for ln in lines:
+            low = ln.lower()
+            if "nvrm: xid" in low or "xid (" in low:
+                health["xid_errors"].append(ln.strip()[:220])
+            elif "hardware error" in low or "mce:" in low or "edac" in low:
+                health["mce_errors"].append(ln.strip()[:220])
+            elif "out of memory" in low or "killed process" in low:
+                health["oom_events"] += 1
+            elif "i/o error" in low or "blk_update_request" in low or "ext4-fs error" in low or "xfs (" in low:
+                health["disk_io_errors"].append(ln.strip()[:220])
+        health["xid_errors"] = health["xid_errors"][-12:]
+        health["mce_errors"] = health["mce_errors"][-10:]
+        health["disk_io_errors"] = health["disk_io_errors"][-10:]
+
+    return health
+
+
+def collect_fast():
+    errors = []
+    data = {
+        "ts": time.time(),
+        "host": socket.gethostname(),
+        "schema": SCHEMA_VERSION,
+        "uptime": collect_uptime(),
+        "load": collect_load(),
+        "cpu": collect_cpu(),
+        "mem": collect_mem(),
+        "disks": collect_disks(),
+    }
+    try:
+        gpus, uuid_to_index = collect_gpus(errors)
+    except Exception as exc:                       # noqa: BLE001 - 采集必须永不炸
+        gpus, uuid_to_index = [], {}
+        errors.append("gpu collect failed: %r" % exc)
+    data["gpus"] = gpus
+
+    try:
+        data["gpu_procs"] = collect_gpu_procs(uuid_to_index, errors)
+    except Exception as exc:                       # noqa: BLE001
+        data["gpu_procs"] = []
+        errors.append("gpu procs failed: %r" % exc)
+
+    try:
+        data["sessions"] = collect_users()
+    except Exception as exc:                       # noqa: BLE001
+        data["sessions"] = []
+        errors.append("sessions failed: %r" % exc)
+
+    try:
+        data["health"] = collect_health()
+    except Exception as exc:                       # noqa: BLE001
+        data["health"] = {}
+        errors.append("health failed: %r" % exc)
+
+    data["errors"] = errors
+    return data
+
+
+# --------------------------------------------------------------------------- #
+# 慢速：存储占用
+# --------------------------------------------------------------------------- #
+def _storage_roots():
+    raw = os.environ.get("OBSERVER_STORAGE_ROOTS")
+    if raw:
+        return [p for p in raw.split(":") if p.strip()]
+
+    cfg = read_file(STORAGE_CONFIG)
+    if cfg:
+        try:
+            roots = json.loads(cfg).get("storage_roots")
+            if isinstance(roots, list) and roots:
+                return [str(p) for p in roots]
+        except (ValueError, AttributeError):
+            pass
+
+    roots = []
+    if os.path.isdir("/home"):
+        roots.append("/home")
+    for line in (read_file("/proc/mounts") or "").splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mount, fstype = parts[1], parts[2]
+        if fstype not in LOCAL_FS:
+            continue
+        if mount.startswith("/mnt/") and mount.count("/") <= 3 and mount not in roots:
+            roots.append(mount)
+    return roots or [DEFAULT_STORAGE_ROOTS]
+
+
+def collect_quota(errors):
+    """如果启用了磁盘配额，用 repquota 拿更准更省 IO 的数字。"""
+    if not shutil.which("repquota"):
+        return []
+    quotas = []
+    for root in _storage_roots():
+        rc, out, err = run_cmd(low_prio(["repquota", "-u", root]), timeout=60)
+        if rc != 0:
+            errors.append("repquota %s: %s" % (root, (err.strip() or "rc=%s" % rc)[:200]))
+            continue
+        started = False
+        for line in out.splitlines():
+            if line.startswith("---"):
+                started = True
+                continue
+            if not started:
+                continue
+            parts = line.split()
+            if len(parts) < 5:
+                continue
+            user, flags, used, soft, hard = parts[0], parts[1], parts[2], parts[3], parts[4]
+            try:
+                used_b = int(used) * 1024          # repquota 默认 1K 块
+                soft_b = int(soft) * 1024 if soft.isdigit() else None
+                hard_b = int(hard) * 1024 if hard.isdigit() else None
+            except ValueError:
+                continue
+            quotas.append({
+                "root": root,
+                "user": user,
+                "used": used_b,
+                "soft": soft_b,
+                "hard": hard_b,
+                "over": flags == "+",
+            })
+    return quotas
+
+
+def _classify_subdir(rel_path):
+    low = rel_path.lower()
+    if "huggingface" in low or ".cache/hf" in low:
+        return "hf_cache"
+    if ".cache/pip" in low or ".cache/uv" in low:
+        return "pip_cache"
+    if ".cache/torch" in low or ".cache/triton" in low:
+        return "torch_cache"
+    if "conda" in low or "miniconda" in low or "anaconda" in low:
+        return "conda"
+    if "wandb" in low:
+        return "wandb"
+    if "ckpt" in low or "checkpoint" in low or "output" in low or "save" in low:
+        return "checkpoints"
+    if ".cache" in low or "tmp" in low:
+        return "cache"
+    return "other"
+
+
+def _scan_top_subdirs(target, timeout=60):
+    """扫描用户目录 2 层深度内最大的 8 个子目录，辅助磁盘治理定位大缓存/checkpoint。"""
+    rc, out, _ = run_cmd(
+        low_prio(["du", "-x", "--max-depth=2", "--block-size=1", target]),
+        timeout=timeout,
+    )
+    if rc != 0 or not out:
+        return []
+    base = target.rstrip("/")
+    items = []
+    for line in out.splitlines():
+        parts = line.split("\t", 1)
+        if len(parts) < 2:
+            parts = line.split(None, 1)
+        if len(parts) < 2:
+            continue
+        try:
+            sz = int(parts[0])
+        except ValueError:
+            continue
+        p = parts[1].strip().rstrip("/")
+        if p == base or not p.startswith(base + "/"):
+            continue
+        rel = p[len(base) + 1:]
+        items.append({
+            "rel": rel,
+            "bytes": sz,
+            "category": _classify_subdir(rel),
+        })
+    items.sort(key=lambda x: -x["bytes"])
+    return items[:8]
+
+
+def collect_smart(errors):
+    """低频只读采集硬盘 SMART 健康状态（需机器装有 smartctl；无则跳过）。"""
+    smartctl = shutil.which("smartctl")
+    if not smartctl:
+        return []
+    rc, out, _ = run_cmd([smartctl, "--scan-open"], timeout=10)
+    if rc != 0 or not out:
+        return []
+    disks = []
+    seen = set()
+    for line in out.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        dev = line.split()[0]
+        if dev in seen:
+            continue
+        seen.add(dev)
+        rc2, out2, _ = run_cmd([smartctl, "-H", "-A", "-i", "-j", dev], timeout=12)
+        if not out2.strip():
+            continue
+        try:
+            j = json.loads(out2)
+        except ValueError:
+            continue
+        passed = (j.get("smart_status") or {}).get("passed")
+        model = j.get("model_name") or j.get("scsi_model_name") or dev
+        temp = (j.get("temperature") or {}).get("current")
+        nvme = j.get("nvme_smart_health_information_log") or {}
+        wear_pct = nvme.get("percentage_used")
+        media_err = nvme.get("media_errors")
+        crit_warn = nvme.get("critical_warning")
+        realloc = None
+        pending = None
+        for attr in (j.get("ata_smart_attributes") or {}).get("table") or []:
+            aname = attr.get("name")
+            rval = (attr.get("raw") or {}).get("value")
+            if aname == "Reallocated_Sector_Ct":
+                realloc = rval
+            elif aname == "Current_Pending_Sector":
+                pending = rval
+        disks.append({
+            "dev": dev,
+            "model": model,
+            "passed": passed,
+            "temp": temp,
+            "wear_pct": wear_pct,
+            "media_errors": media_err,
+            "critical_warning": crit_warn,
+            "reallocated_sectors": realloc,
+            "pending_sectors": pending,
+        })
+    return disks
+
+
+def collect_storage(per_dir_timeout=300, total_timeout=3600):
+    """各用户目录占用 + 2 层 Top 子目录 + SMART 磁盘体检。"""
+    errors = []
+    started = time.time()
+    dirs = []
+    seen_real = set()
+    for root in _storage_roots():
+        try:
+            entries = sorted(os.listdir(root))
+        except OSError as exc:
+            errors.append("listdir %s: %s" % (root, exc))
+            continue
+        for name in entries:
+            path = os.path.join(root, name)
+            target = os.path.realpath(path) if os.path.islink(path) else path
+            if not os.path.isdir(target):
+                continue
+            # 同一个目录可能从 /home 和 /mnt/... 各看到一次，去重
+            if target in seen_real:
+                continue
+            seen_real.add(target)
+            if time.time() - started > total_timeout:
+                errors.append("storage scan aborted: total timeout %ss" % total_timeout)
+                break
+            t0 = time.time()
+            rc, out, err = run_cmd(
+                low_prio(["du", "-sx", "--block-size=1", target]),
+                timeout=per_dir_timeout,
+            )
+            size = None
+            if rc == 0 and out.strip():
+                try:
+                    size = int(out.split()[0])
+                except ValueError:
+                    size = None
+            if rc != 0:
+                errors.append("du %s: %s" % (path, (err.strip() or "rc=%s" % rc)[:200]))
+            top_subdirs = []
+            if size is not None and size > 100 * 1024 * 1024 and (time.time() - started) < total_timeout:
+                top_subdirs = _scan_top_subdirs(target, timeout=min(90, per_dir_timeout))
+            dirs.append({
+                "path": path,
+                "user": name,
+                "bytes": size,
+                "seconds": round(time.time() - t0, 2),
+                "ok": size is not None,
+                "top_subdirs": top_subdirs,
+            })
+
+    try:
+        quota = collect_quota(errors)
+    except Exception as exc:                       # noqa: BLE001
+        quota = []
+        errors.append("quota failed: %r" % exc)
+
+    try:
+        smart = collect_smart(errors)
+    except Exception as exc:                       # noqa: BLE001
+        smart = []
+        errors.append("smart failed: %r" % exc)
+
+    return {
+        "ts": time.time(),
+        "schema": SCHEMA_VERSION,
+        "roots": _storage_roots(),
+        "dirs": dirs,
+        "quota": quota,
+        "smart": smart,
+        "elapsed": round(time.time() - started, 1),
+        "errors": errors,
+    }
+
+
+# --------------------------------------------------------------------------- #
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="只读采集本机状态，输出 JSON")
+    ap.add_argument("--storage", action="store_true", help="只采集存储占用（慢）")
+    ap.add_argument("--all", action="store_true", help="快速指标 + 存储占用")
+    ap.add_argument("--du-timeout", type=int, default=300,
+                    help="单个目录 du 的超时秒数（默认 300）")
+    args = ap.parse_args(argv)
+
+    result = {
+        "schema": SCHEMA_VERSION,
+        "ts": time.time(),
+        "mode": "all" if args.all else ("storage" if args.storage else "fast"),
+        "fast": None,
+        "storage": None,
+    }
+    try:
+        if args.all or not args.storage:
+            result["fast"] = collect_fast()
+        if args.all or args.storage:
+            result["storage"] = collect_storage(per_dir_timeout=args.du_timeout)
+    except Exception as exc:                       # noqa: BLE001 - 永不以非 0 退出
+        result["fatal"] = repr(exc)
+
+    sys.stdout.write(json.dumps(result, ensure_ascii=False))
+    sys.stdout.write("\n")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(0)
+    except Exception as exc:                       # noqa: BLE001
+        sys.stdout.write(json.dumps({"schema": SCHEMA_VERSION, "fatal": repr(exc)}) + "\n")
+        sys.exit(0)

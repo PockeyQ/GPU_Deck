@@ -1,0 +1,31 @@
+# Secrets, keys, certs & runtime data (NEVER commit)
+.secrets/
+deploy/ssl/
+data/
+*.db
+*.db-wal
+*.db-shm
+*.key
+*.pem
+*.crt
+*.secret
+*.env
+backend/_tok.txt
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
