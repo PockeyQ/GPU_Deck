@@ -73,14 +73,53 @@
     <section class="panel browser" :class="{ dragging }">
       <div v-if="dragging && hasCred" class="drop-overlay">
         <Icon name="upload" :size="30" />
-        <div>松开鼠标即可上传到 <b class="mono">~/{{ path }}</b></div>
+        <div>松开鼠标即可上传到 <b class="mono">{{ absPath || home || '~' }}</b></div>
+      </div>
+
+      <!-- Quick Root / Multi-Disk Switcher (Auto-enabled for root/sudo or multi-disk users) -->
+      <div v-if="hasCred && (canBrowseRoot || quickRoots.length > 1)" class="roots-bar">
+        <span v-if="canBrowseRoot" class="priv-pill" :title="privMode === 'root' ? '检测到 root 账号，可自由切换服务器任意目录' : '检测到该账号拥有 sudo 权限，可自由切换至 /mnt/disk1、/mnt/disk2 等全盘目录'">
+          <Icon name="shield" :size="13" />
+          <span>{{ privMode === 'root' ? 'Root 全盘浏览' : 'Sudo 全盘浏览' }}</span>
+        </span>
+        <span v-else class="priv-pill personal">
+          <Icon name="disk" :size="13" />
+          <span>我的多盘目录</span>
+        </span>
+
+        <div class="root-chips">
+          <button
+            v-for="qr in quickRoots"
+            :key="qr.abs_path"
+            type="button"
+            class="root-chip mono"
+            :class="[qr.kind, { active: isQuickRootActive(qr) }]"
+            @click="go(qr.path)"
+          >
+            {{ qr.label }}
+          </button>
+        </div>
+
+        <div v-if="canBrowseRoot" class="jump-box">
+          <el-input
+            v-model="jumpInput"
+            size="small"
+            placeholder="输入任意路径如 /mnt/disk2 回车跳转"
+            style="width: 240px"
+            @keyup.enter="jumpToPath"
+          >
+            <template #append>
+              <el-button size="small" @click="jumpToPath">跳转</el-button>
+            </template>
+          </el-input>
+        </div>
       </div>
 
       <div class="browser-bar">
         <div class="crumbs-wrap">
           <button
             class="up-btn"
-            :disabled="!path"
+            :disabled="!canGoParent"
             title="返回上一级"
             @click="goParent"
           >
@@ -88,10 +127,10 @@
           </button>
           <el-breadcrumb separator="/">
             <el-breadcrumb-item>
-              <button class="crumb-btn mono" @click="go('')">{{ home || '~' }}</button>
+              <button class="crumb-btn mono" @click="go(crumbRoot.target)">{{ crumbRoot.label }}</button>
             </el-breadcrumb-item>
-            <el-breadcrumb-item v-for="(p, i) in parts" :key="i">
-              <button class="crumb-btn mono" @click="go(parts.slice(0, i + 1).join('/'))">{{ p }}</button>
+            <el-breadcrumb-item v-for="(seg, i) in crumbItems" :key="i">
+              <button class="crumb-btn mono" @click="go(seg.target)">{{ seg.label }}</button>
             </el-breadcrumb-item>
           </el-breadcrumb>
           <button class="mini-copy" title="复制当前目录绝对路径" @click="copyCurPath">
@@ -301,6 +340,12 @@ const hasCred = ref(false)
 const metaLoaded = ref(false)
 const home = ref('')
 const path = ref('')
+const absPath = ref('')
+const canBrowseRoot = ref(false)
+const privMode = ref('user')
+const personalRoots = ref([])
+const quickRoots = ref([])
+const jumpInput = ref('')
 const entries = ref([])
 const loading = ref(false)
 const error = ref('')
@@ -321,7 +366,72 @@ const imgVisible = ref(false)
 const imgUrl = ref('')
 const imgTitle = ref('')
 
-const parts = computed(() => path.value.split('/').filter(Boolean))
+const isAbsoluteMode = computed(() => path.value.startsWith('/'))
+
+const activePersonalRoot = computed(() => {
+  if (!isAbsoluteMode.value) return home.value || ''
+  const norm = path.value.replace(/\/+$/, '') || '/'
+  const sorted = personalRoots.value.slice().sort((a, b) => b.length - a.length)
+  for (const r of sorted) {
+    const rn = r.replace(/\/+$/, '') || '/'
+    if (norm === rn || norm.startsWith(rn + '/')) return rn
+  }
+  return ''
+})
+
+const crumbRoot = computed(() => {
+  if (!isAbsoluteMode.value) {
+    return { label: home.value || '~', target: '' }
+  }
+  if (canBrowseRoot.value) {
+    return { label: '/', target: '/' }
+  }
+  const base = activePersonalRoot.value || home.value || '/'
+  return { label: base, target: base }
+})
+
+const crumbItems = computed(() => {
+  if (!isAbsoluteMode.value) {
+    const segs = path.value.split('/').filter(Boolean)
+    return segs.map((label, i) => ({ label, target: segs.slice(0, i + 1).join('/') }))
+  }
+  const norm = path.value.replace(/\/+$/, '') || '/'
+  if (canBrowseRoot.value) {
+    if (norm === '/') return []
+    const segs = norm.split('/').filter(Boolean)
+    return segs.map((label, i) => ({ label, target: '/' + segs.slice(0, i + 1).join('/') }))
+  }
+  const base = crumbRoot.value.target.replace(/\/+$/, '') || '/'
+  const rest = norm === base ? '' : norm.slice(base.length).replace(/^\/+/, '')
+  const segs = rest.split('/').filter(Boolean)
+  return segs.map((label, i) => ({
+    label,
+    target: `${base}/${segs.slice(0, i + 1).join('/')}`,
+  }))
+})
+
+const canGoParent = computed(() => {
+  if (!isAbsoluteMode.value) {
+    if (path.value) return true
+    return canBrowseRoot.value && !!home.value && home.value !== '/'
+  }
+  const norm = path.value.replace(/\/+$/, '') || '/'
+  if (canBrowseRoot.value) return norm !== '/'
+  const base = (activePersonalRoot.value || '').replace(/\/+$/, '')
+  return !!base && norm !== base
+})
+
+function isQuickRootActive(qr) {
+  const cur = (absPath.value || home.value || '').replace(/\/+$/, '') || '/'
+  const target = (qr.abs_path || '').replace(/\/+$/, '') || '/'
+  return cur === target
+}
+
+function jumpToPath() {
+  const v = jumpInput.value.trim()
+  if (!v) return
+  go(v)
+}
 const editorDirty = computed(() => editorContent.value !== editorInitial.value)
 const lineCount = computed(() => (editorContent.value ? editorContent.value.split('\n').length : 0))
 const editorBytes = computed(() => new Blob([editorContent.value]).size)
@@ -468,6 +578,13 @@ async function load() {
     const r = await get(`/api/files/${id.value}/list`, { path: path.value })
     entries.value = r.entries || []
     home.value = r.home || home.value
+    path.value = r.path ?? path.value
+    absPath.value = r.abs_path || (path.value.startsWith('/') ? path.value : (home.value ? (path.value ? `${home.value}/${path.value}` : home.value) : ''))
+    canBrowseRoot.value = !!r.can_browse_root
+    privMode.value = r.priv_mode || 'user'
+    personalRoots.value = r.personal_roots || []
+    quickRoots.value = r.quick_roots || []
+    jumpInput.value = absPath.value
   } catch (e) {
     error.value = e.message
     entries.value = []
@@ -476,8 +593,15 @@ async function load() {
   }
 }
 
-const join = (...xs) => xs.filter((x) => x !== '' && x != null).join('/')
-const fullPath = (row) => join(path.value, row.name)
+function joinInCurDir(name) {
+  if (path.value.startsWith('/')) {
+    const base = path.value.replace(/\/+$/, '')
+    return base ? `${base}/${name}` : `/${name}`
+  }
+  return path.value ? `${path.value}/${name}` : name
+}
+
+const fullPath = (row) => (row?.path != null ? row.path : joinInCurDir(row.name))
 
 function go(p) {
   path.value = p
@@ -485,9 +609,25 @@ function go(p) {
 }
 
 function goParent() {
-  if (!path.value) return
-  const ps = parts.value.slice(0, -1)
-  go(ps.join('/'))
+  if (!canGoParent.value) return
+  if (!isAbsoluteMode.value) {
+    const segs = path.value.split('/').filter(Boolean)
+    if (segs.length) {
+      go(segs.slice(0, -1).join('/'))
+      return
+    }
+    if (canBrowseRoot.value && home.value && home.value !== '/') {
+      const hSegs = home.value.split('/').filter(Boolean)
+      go(hSegs.length > 1 ? '/' + hSegs.slice(0, -1).join('/') : '/')
+    }
+    return
+  }
+  const segs = path.value.split('/').filter(Boolean)
+  if (segs.length <= 1) {
+    go('/')
+  } else {
+    go('/' + segs.slice(0, -1).join('/'))
+  }
 }
 
 function openDir(row) {
@@ -570,7 +710,7 @@ async function createFile() {
       inputPattern: /^[^/\\]+$/,
       inputErrorMessage: '不能包含 / 或 \\',
     })
-    const target = join(path.value, value.trim())
+    const target = joinInCurDir(value.trim())
     await put(`/api/files/${id.value}/write`, { path: target, content: '' })
     ElMessage.success('已创建文件')
     await load()
@@ -589,7 +729,7 @@ async function mkdir() {
       inputPattern: /^[^/\\]+$/,
       inputErrorMessage: '不能包含 / 或 \\',
     })
-    await post(`/api/files/${id.value}/mkdir`, { path: join(path.value, value.trim()) })
+    await post(`/api/files/${id.value}/mkdir`, { path: joinInCurDir(value.trim()) })
     ElMessage.success('已创建目录')
     load()
   } catch (e) {
@@ -677,7 +817,7 @@ function onDrop(ev) {
 }
 
 async function copyCurPath() {
-  const abs = home.value ? (path.value ? `${home.value}/${path.value}` : home.value) : `~/${path.value}`
+  const abs = absPath.value || (home.value ? (path.value ? `${home.value}/${path.value}` : home.value) : `~/${path.value}`)
   try {
     await copyText(abs)
     ElMessage.success(`已复制路径 ${abs}`)
@@ -685,8 +825,7 @@ async function copyCurPath() {
 }
 
 async function copyItemPath(row) {
-  const rel = fullPath(row)
-  const abs = home.value ? `${home.value}/${rel}` : `~/${rel}`
+  const abs = row.abs_path || (fullPath(row).startsWith('/') ? fullPath(row) : (home.value ? `${home.value}/${fullPath(row)}` : `~/${fullPath(row)}`))
   try {
     await copyText(abs)
     ElMessage.success(`已复制 ${abs}`)
@@ -695,7 +834,18 @@ async function copyItemPath(row) {
 
 watch(id, () => {
   path.value = String(route.query.path || '')
+  canBrowseRoot.value = false
+  quickRoots.value = []
+  personalRoots.value = []
   loadCredState().then(load)
+})
+
+watch(() => route.query.path, (nextPath) => {
+  const target = String(nextPath || '')
+  if (target !== path.value) {
+    path.value = target
+    load()
+  }
 })
 
 onMounted(() => {
@@ -825,6 +975,66 @@ onMounted(() => {
   color: var(--accent-primary);
   font-size: 15px;
   pointer-events: none;
+}
+
+.roots-bar {
+  padding: 9px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--accent-primary-soft) 35%, var(--bg-elevated));
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.priv-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--accent-idle-soft);
+  color: var(--accent-idle);
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.priv-pill.personal {
+  background: var(--accent-primary-soft);
+  color: var(--accent-primary);
+}
+
+.root-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex: 1;
+}
+
+.root-chip {
+  padding: 3px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+.root-chip:hover {
+  border-color: var(--accent-primary);
+  color: var(--accent-primary);
+}
+.root-chip.active {
+  background: var(--accent-primary);
+  border-color: var(--accent-primary);
+  color: #fff;
+  font-weight: 600;
+}
+
+.jump-box {
+  margin-left: auto;
 }
 
 .browser-bar {

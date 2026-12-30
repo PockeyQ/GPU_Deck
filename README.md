@@ -25,8 +25,9 @@
     4. 携带有效 `reservation_id` 通过 `tmux` 启动（自动注入 `CUDA_VISIBLE_DEVICES`），支持 `tmux-status` / `log-tail` 巡检与超时续期；
     5. 任务正常结束、OOM 报错或中止后必须立刻调用 `release` 释放预约标签。
   - 同时支持个人免密令牌 **PAT（`gp_pat_...`）**、零依赖 **MCP Server（`agent-tools/gpudeck_mcp.py`）**、**CLI（`agent-tools/gpudeck_cli.py`）** 与在线试跑 `/api/agent/brief`。
-- **训练日志实时追踪与 `tmux` 工作台（`/files`、`/terminal`）**：
-  - 文件页针对 `.log / .txt / .out` 提供「实时追踪」弹窗（WebSocket 流式 `tail -f`），自动正则解析 `loss` / `step` / `epoch` / `lr` 并实时绘制 Loss 迷你折线图；进程页工作目录一键直达文件页。
+- **训练日志实时追踪、`tmux` 工作台与多盘/Root 文件管理（`/files`、`/terminal`）**：
+  - 文件管理自动识别用户在各挂载盘上的专属目录（如 `/home/<user>`、`/mnt/disk1/<user>`、`/mnt/disk2/<user>`），普通用户仍严格隔离在本人目录内；若目标服务器账号**自动检测到具备 `root` 或 `sudo` 权限**，则自动解锁**全盘自由浏览与切换**（提供 `/mnt/disk1`、`/mnt/disk2`、`/home`、`/` 等快捷切换与任意路径回车直达，同时禁止删除系统关键根目录）。
+  - 文件页针对 `.log / .txt / .out` 提供「实时追踪」弹窗（WebSocket 流式 `tail -f`），自动正则解析 `loss` / `step` / `epoch` / `lr` 并实时绘制 Loss 迷你折线图；进程页工作目录与磁盘治理页大目录一键精准直达对应目录。
   - 终端页内置可折叠 `tmux` 工作台抽屉，支持一键新建会话向导（自动拼装 `CUDA_VISIBLE_DEVICES`）、无侵入截屏预览、Attach/Detach/Kill、常用快捷键发送与 SSH 端口转发命令生成（TensorBoard / Jupyter / Visdom）。
 - **全维硬件体检中心（`/health`）**：`observer-collect`（Schema v2）覆盖 GPU 掉卡检测（`expected_gpu_count`）、PCIe 速率/通道降级、限频、ECC 不可纠错、驱动版本、内核 `dmesg`（NVIDIA Xid / MCE / OOM / 磁盘 I/O 错误）、CPU 温度、内存 EDAC、只读挂载与硬盘 `smartctl` SMART 磨损体检，自动生成集群健康评分。
 - **磁盘空间治理助手（`/storage`）**：各节点挂载点水位条、成员跨机存储占比环形图、两级大目录自动归类（HF/PyTorch/Conda/Pip 缓存、Checkpoints、数据集）与“仅看我的 → 去文件页清理”安全路径。
@@ -48,7 +49,7 @@ agent-tools/                  # 零依赖 Coding Agent 接入工具包（下载�
   gpudeck_cli.py              #   命令行客户端（支持账密对话登录、PAT、日历、tmux 启动与状态巡检）
 backend/                      # FastAPI：认证、采集、日历、公告、Agent、tmux、日志流、硬件体检、SFTP、审计
   app/                        #   应用代码
-  tests/                      #   28 个自动化测试（含内置 SSH 服务与全套 v3.x 接口测试）
+  tests/                      #   29 个自动化测试（含内置 SSH 服务与全套 v3.x 接口/文件沙箱测试）
 frontend/                     # Vue3 + Element Plus + ECharts + xterm.js（默认明亮小清新主题），产物在 frontend/dist
 deploy/
   deploy.py                   # 从开发机一键部署到目标管理机（支持 --host / --port / --user / --https-port）

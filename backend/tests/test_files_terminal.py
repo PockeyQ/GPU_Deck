@@ -176,6 +176,54 @@ def test_files_jail_blocks_escape(client, auth, host_id, cred):
     )
     assert bad4.status_code == 403
 
+    # 不存在的路径必须返回 404 而非 500；传入文件路径必须返回 400 而非 500
+    missing = client.get(
+        "/api/files/%d/list" % host_id, params={"path": "nonexistent_dir_xyz"}, headers=auth
+    )
+    assert missing.status_code == 404
+    not_dir = client.get(
+        "/api/files/%d/list" % host_id, params={"path": "hello.txt"}, headers=auth
+    )
+    assert not_dir.status_code == 400
+
+
+def test_files_root_privilege_can_switch_dirs(client, auth, host_id, cred, ssh_server):
+    import time
+    from app.routers import files as files_router
+
+    key = (host_id, ssh_server["user"])
+    old = files_router._PRIV_CACHE.get(key)
+    try:
+        # 模拟自动检测到该用户具备 sudo/root 权限
+        files_router._PRIV_CACHE[key] = (
+            time.time(),
+            {"uid": 1000, "can_browse_root": True, "priv_mode": "sudo"},
+        )
+        outside_posix = "/" + ssh_server["outside"].as_posix().lstrip("/")
+        res = client.get(
+            "/api/files/%d/list" % host_id,
+            params={"path": outside_posix},
+            headers=auth,
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["can_browse_root"] is True
+        assert body["priv_mode"] == "sudo"
+        assert any(e["name"] == "secret.txt" for e in body["entries"])
+
+        # 不能删除系统根目录
+        del_root = client.post(
+            "/api/files/%d/delete" % host_id,
+            json={"path": "/", "recursive": True},
+            headers=auth,
+        )
+        assert del_root.status_code == 400
+    finally:
+        if old is not None:
+            files_router._PRIV_CACHE[key] = old
+        else:
+            files_router._PRIV_CACHE.pop(key, None)
+
 
 def test_terminal_requires_token(client, host_id):
     with pytest.raises(WebSocketDisconnect):

@@ -54,8 +54,8 @@
               </el-tag>
             </template>
           </el-table-column>
-          <el-table-column label="子目录路径" min-width="260" show-overflow-tooltip>
-            <template #default="{ row }"><span class="mono">~/{{ row.rel }}</span></template>
+          <el-table-column label="子目录路径" min-width="280" show-overflow-tooltip>
+            <template #default="{ row }"><span class="mono">{{ row.full_path || `~/${row.rel}` }}</span></template>
           </el-table-column>
           <el-table-column label="体积" width="120" sortable prop="bytes">
             <template #default="{ row }"><b class="num">{{ fmtBytes(row.bytes) }}</b></template>
@@ -183,7 +183,7 @@ const visibleDirs = computed(() => {
 })
 
 function openInFiles(row) {
-  router.push({ path: `/host/${row.host_id}/files`, query: { path: row.rel } })
+  router.push({ path: `/host/${row.host_id}/files`, query: { path: row.full_path || row.rel } })
 }
 
 async function load() {

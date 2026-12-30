@@ -210,9 +210,8 @@ function isSuspectStuck(row) {
 }
 
 function openCwd(row) {
-  const m = String(row.cwd || '').match(/^\/(?:home|mnt\/[^/]+)\/[^/]+\/?(.*)$/)
-  const rel = m ? m[1] : ''
-  router.push({ path: `/host/${row.host_id}/files`, query: rel ? { path: rel } : {} })
+  const target = String(row.cwd || '').trim()
+  router.push({ path: `/host/${row.host_id}/files`, query: target ? { path: target } : {} })
 }
 
 const loading = ref(false)
