@@ -276,13 +276,15 @@
         <!-- ==================== TAB 2: 历史用卡日历 & 算力周月报（仅管理员） ==================== -->
         <el-tab-pane v-if="isAdmin" label="历史用卡日历 & 算力周月报（管理员）" name="history">
           <div class="bar">
-            <el-radio-group v-model="histDays" size="small" @change="loadHistory">
+            <el-radio-group v-model="histDays" size="small" @change="onHistRangeChange">
+              <el-radio-button :value="1">今天</el-radio-button>
+              <el-radio-button :value="3">近 3 天</el-radio-button>
               <el-radio-button :value="7">近 7 天</el-radio-button>
               <el-radio-button :value="14">近 14 天</el-radio-button>
               <el-radio-button :value="30">近 30 天</el-radio-button>
               <el-radio-button :value="90">近 90 天</el-radio-button>
             </el-radio-group>
-            <el-select v-model="histHostId" size="small" clearable placeholder="全部节点" style="width: 130px" @change="loadHistory">
+            <el-select v-model="histHostId" size="small" clearable placeholder="全部节点" style="width: 120px" @change="onHistRangeChange">
               <el-option v-for="h in store.hosts" :key="h.id" :label="h.name" :value="h.id" />
             </el-select>
             <el-button size="small" :loading="loadingHist" @click="loadHistory">刷新统计</el-button>
@@ -291,11 +293,18 @@
             <el-button size="small" :disabled="!history.users_rank?.length" @click="exportHistoryCsv">导出周/月报 CSV</el-button>
           </div>
 
+          <div v-if="history.range_start" class="hist-meta-bar num">
+            <span>统计区间：<b>{{ history.range_start }} ~ {{ history.range_end }}</b>（共 {{ history.days }} 天，其中 {{ history.recorded_days ?? 0 }} 天有用卡记录）</span>
+            <span v-if="history.first_record_date" class="muted">
+              · 系统自 {{ history.first_record_date }} 起开始按小时累计历史账单
+            </span>
+          </div>
+
           <!-- Admin Monthly Usage Calendar Grid + Member Ranking -->
-          <div class="hist-charts">
+          <div class="hist-charts" v-loading="loadingHist">
             <div class="hc-card">
               <div class="hc-head">
-                <span class="hc-title">历史用卡月历格子（点击日期筛查当日谁用了卡）</span>
+                <span class="hc-title">历史用卡月历格子（点击任意日期查当日明细）</span>
                 <div class="nav-group compact">
                   <button class="nav-btn" @click="shiftHistMonth(-1)">‹</button>
                   <span class="period-label num">{{ histMonthTitle }}</span>
@@ -316,7 +325,7 @@
                     { 'other-month': !c.inMonth, 'is-selected': selectedDate === c.key },
                   ]"
                   :title="`${c.key}：累计 ${c.hours} GPU·小时`"
-                  @click="selectedDate = selectedDate === c.key ? '' : c.key"
+                  @click="selectHistDate(c.key)"
                 >
                   <span class="hcc-day num">{{ c.day }}</span>
                   <span v-if="c.hours > 0" class="hcc-val num">{{ c.hours }}h</span>
@@ -325,14 +334,14 @@
             </div>
 
             <div class="hc-card">
-              <div class="hc-title">成员累计 GPU·小时排行</div>
-              <EChartBox :option="userHoursOption" :height="255" :empty="!history.users_rank?.length" empty-text="尚无历史用卡累计（采集运行后自动累计）" />
+              <div class="hc-title">成员累计 GPU·小时排行（点击柱条筛选该成员明细）</div>
+              <EChartBox :option="userHoursOption" :height="255" :empty="!history.users_rank?.length" empty-text="尚无历史用卡累计（采集运行后自动累计）" @chart-click="onUserRankClick" />
             </div>
           </div>
 
           <div class="hist-charts">
             <div class="hc-card">
-              <div class="hc-title">每日全集群算力消耗（点击柱条查当日明细）</div>
+              <div class="hc-title">每日全集群算力消耗（{{ history.days || histDays }} 天 · 点击柱条查当日明细）</div>
               <EChartBox :option="dailyBarOption" :height="220" :empty="!history.daily?.length" @chart-click="onDailyClick" />
             </div>
             <div class="hc-card">
@@ -341,31 +350,80 @@
             </div>
           </div>
 
-          <div class="sub-head">
-            <span>{{ selectedDate ? `${selectedDate} 逐小时用卡明细` : '近期逐小时用卡流水' }}</span>
-            <el-button v-if="selectedDate" link size="small" type="primary" @click="selectedDate = ''">显示全部日期</el-button>
+          <div class="sub-head detail-head">
+            <div class="dh-left">
+              <span>
+                {{ selectedDate ? `${selectedDate} 逐小时用卡明细` : `近 ${history.days || histDays} 天逐小时用卡明细` }}
+              </span>
+              <span class="pill pill-muted num">{{ detailRows.length }} 条</span>
+              <span v-if="selectedUser" class="pill pill-primary">成员：{{ selectedUser }}</span>
+            </div>
+            <div class="dh-tools">
+              <el-select
+                v-model="selectedUser"
+                size="small"
+                clearable
+                placeholder="筛选成员"
+                style="width: 130px"
+                @change="loadHistoryDetail"
+              >
+                <el-option
+                  v-for="u in history.users_rank || []"
+                  :key="u.username"
+                  :label="`${u.username} (${u.gpu_hours}h)`"
+                  :value="u.username"
+                />
+              </el-select>
+              <el-button v-if="selectedDate || selectedUser" link size="small" type="primary" @click="clearHistFilters">
+                清除筛选
+              </el-button>
+            </div>
           </div>
-          <el-table :data="filteredHours" size="small" empty-text="暂无记录">
-            <el-table-column label="日期与时段" width="150">
+
+          <div v-if="detailUserSummary.length" class="day-users-strip">
+            <span class="muted small">{{ selectedDate ? `${selectedDate} 成员汇总：` : '当前明细成员汇总：' }}</span>
+            <button
+              v-for="u in detailUserSummary"
+              :key="u.username"
+              type="button"
+              class="du-chip"
+              :class="{ active: selectedUser === u.username }"
+              @click="toggleHistUser(u.username)"
+            >
+              <b>{{ u.username }}</b>
+              <span class="num">{{ u.gpu_hours }}h</span>
+            </button>
+          </div>
+
+          <el-table :data="detailRows" v-loading="loadingDetail" size="small" empty-text="该筛选条件下暂无用卡记录">
+            <el-table-column label="日期与时段" width="160">
               <template #default="{ row }">
-                <span class="num">{{ row.date }} {{ String(row.hour).padStart(2, '0') }}:00</span>
+                <span class="num">{{ row.date }} {{ String(row.hour).padStart(2, '0') }}:00-{{ String((row.hour + 1) % 24).padStart(2, '0') }}:00</span>
               </template>
             </el-table-column>
-            <el-table-column prop="host_name" label="节点" width="80" />
-            <el-table-column label="显卡" width="175">
+            <el-table-column prop="host_name" label="节点" width="80">
+              <template #default="{ row }"><b class="mono">{{ row.host_name }}</b></template>
+            </el-table-column>
+            <el-table-column label="显卡" width="185">
               <template #default="{ row }">
                 <span class="mono">GPU {{ row.gpu_index }}</span>
                 <span class="muted tiny" style="margin-left: 6px">{{ shortGpuName(row.gpu_model) }}</span>
               </template>
             </el-table-column>
-            <el-table-column prop="username" label="使用人" width="120" />
-            <el-table-column label="折算卡时" width="100">
+            <el-table-column prop="username" label="使用人" width="125">
+              <template #default="{ row }">
+                <el-link type="primary" :underline="false" @click="toggleHistUser(row.username)">
+                  {{ row.username }}
+                </el-link>
+              </template>
+            </el-table-column>
+            <el-table-column label="折算卡时" width="100" sortable prop="gpu_hours">
               <template #default="{ row }"><b class="num">{{ row.gpu_hours }} h</b></template>
             </el-table-column>
-            <el-table-column label="平均算力" width="100">
+            <el-table-column label="平均算力" width="100" sortable prop="avg_util">
               <template #default="{ row }"><span class="num">{{ row.avg_util }}%</span></template>
             </el-table-column>
-            <el-table-column label="平均显存" width="110">
+            <el-table-column label="平均显存" width="110" sortable prop="avg_vram">
               <template #default="{ row }"><span class="num">{{ fmtBytes(row.avg_vram) }}</span></template>
             </el-table-column>
           </el-table>
@@ -835,12 +893,16 @@ async function loadReservations() {
 }
 
 /* ==================== TAB 2: 历史统计（管理员） ==================== */
-const histDays = ref(30)
+const histDays = ref(7)
 const histHostId = ref(null)
 const histMonthCursor = ref(new Date())
 const loadingHist = ref(false)
+const loadingDetail = ref(false)
 const selectedDate = ref('')
+const selectedUser = ref('')
 const history = ref({ total_gpu_hours: 0, users_rank: [], daily: [], heatmap: [], hourly_detail: [] })
+const detailRows = ref([])
+const detailUserSummary = ref([])
 
 const histMonthTitle = computed(() => {
   const d = histMonthCursor.value
@@ -896,7 +958,17 @@ async function loadHistory() {
   try {
     const q = new URLSearchParams({ days: String(histDays.value) })
     if (histHostId.value) q.set('host_id', String(histHostId.value))
-    history.value = await get(`/api/calendar/history?${q.toString()}`)
+    const r = await get(`/api/calendar/history?${q.toString()}`)
+    history.value = r
+    if (selectedDate.value || selectedUser.value) {
+      await loadHistoryDetail()
+    } else {
+      detailRows.value = r.hourly_detail || r.recent_hours || []
+      detailUserSummary.value = (r.users_rank || []).slice(0, 12).map((u) => ({
+        username: u.username,
+        gpu_hours: u.gpu_hours,
+      }))
+    }
   } catch (e) {
     ElMessage.error(e.message)
   } finally {
@@ -904,18 +976,58 @@ async function loadHistory() {
   }
 }
 
+async function loadHistoryDetail() {
+  if (!isAdmin.value) return
+  loadingDetail.value = true
+  try {
+    const q = new URLSearchParams({ days: String(histDays.value), limit: '500' })
+    if (histHostId.value) q.set('host_id', String(histHostId.value))
+    if (selectedDate.value) q.set('date', selectedDate.value)
+    if (selectedUser.value) q.set('username', selectedUser.value)
+    const r = await get(`/api/calendar/history/detail?${q.toString()}`)
+    detailRows.value = r.items || []
+    detailUserSummary.value = r.user_summary || []
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    loadingDetail.value = false
+  }
+}
+
+function onHistRangeChange() {
+  selectedDate.value = ''
+  loadHistory()
+}
+
+function selectHistDate(d) {
+  selectedDate.value = selectedDate.value === d ? '' : d
+  loadHistoryDetail()
+}
+
+function toggleHistUser(uname) {
+  selectedUser.value = selectedUser.value === uname ? '' : uname
+  loadHistoryDetail()
+}
+
+function clearHistFilters() {
+  selectedDate.value = ''
+  selectedUser.value = ''
+  loadHistoryDetail()
+}
+
 function onTabChange(name) {
-  if (name === 'history' && !history.value.users_rank?.length) loadHistory()
+  if (name === 'history') loadHistory()
 }
 
 function onDailyClick(params) {
-  selectedDate.value = selectedDate.value === params.name ? '' : params.name
+  if (!params?.name) return
+  selectHistDate(params.name)
 }
 
-const filteredHours = computed(() => {
-  const rows = history.value.hourly_detail || []
-  return selectedDate.value ? rows.filter((r) => r.date === selectedDate.value) : rows.slice(0, 120)
-})
+function onUserRankClick(params) {
+  if (!params?.name) return
+  toggleHistUser(params.name)
+}
 
 const userHoursOption = computed(() => {
   const dark = store.theme === 'dark'
@@ -931,9 +1043,14 @@ const userHoursOption = computed(() => {
       name: 'GPU·小时',
       type: 'bar',
       barMaxWidth: 18,
-      itemStyle: { color: '#0EA5E9', borderRadius: [0, 7, 7, 0] },
       label: { show: true, position: 'right', color: textSub, fontSize: 11, formatter: '{c}h' },
-      data: items.map((u) => u.gpu_hours),
+      data: items.map((u) => ({
+        value: u.gpu_hours,
+        itemStyle: {
+          color: u.username === selectedUser.value ? '#F59E0B' : '#0EA5E9',
+          borderRadius: [0, 7, 7, 0],
+        },
+      })),
     }],
   }
 })
@@ -1396,6 +1513,53 @@ onMounted(loadReservations)
 .wgc-row2 { font-size: 11px; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* ==================== TAB 2: ADMIN HISTORY GRID ==================== */
+.hist-meta-bar {
+  margin-bottom: 12px;
+  padding: 7px 12px;
+  border-radius: 9px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.detail-head {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.dh-left, .dh-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.day-users-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.du-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.du-chip:hover { border-color: var(--accent-primary); color: var(--accent-primary); }
+.du-chip.active {
+  background: var(--accent-primary);
+  border-color: var(--accent-primary);
+  color: #fff;
+}
+
 .hist-charts {
   display: grid;
   grid-template-columns: 1fr 1fr;

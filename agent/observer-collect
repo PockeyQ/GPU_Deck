@@ -738,9 +738,19 @@ def _scan_top_subdirs(target, timeout=60):
     return items[:8]
 
 
+def find_smartctl():
+    path = shutil.which("smartctl")
+    if path:
+        return path
+    for cand in ("/usr/sbin/smartctl", "/sbin/smartctl", "/usr/bin/smartctl", "/usr/local/bin/smartctl"):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
 def collect_smart(errors):
     """低频只读采集硬盘 SMART 健康状态（需机器装有 smartctl；无则跳过）。"""
-    smartctl = shutil.which("smartctl")
+    smartctl = find_smartctl()
     if not smartctl:
         return []
     rc, out, _ = run_cmd([smartctl, "--scan-open"], timeout=10)

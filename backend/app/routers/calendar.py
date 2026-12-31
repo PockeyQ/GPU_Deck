@@ -354,6 +354,40 @@ def cancel_reservation(
 # --------------------------------------------------------------------------- #
 # 管理员专属：历史用卡日历 + 周/月算力统计大屏
 # --------------------------------------------------------------------------- #
+def _local_day_bounds(days: int) -> tuple[datetime.date, datetime.date, int]:
+    """返回 (start_date, end_date, since_bucket_hour)，按本地自然日 00:00 对齐。"""
+    today = datetime.date.today()
+    start_date = today - datetime.timedelta(days=max(0, days - 1))
+    start_dt = datetime.datetime.combine(start_date, datetime.time.min)
+    return start_date, today, int(start_dt.timestamp() // 3600) * 3600
+
+
+def _row_to_hourly_entry(r, host_map: dict[int, str], sample_hours: float) -> Optional[dict[str, Any]]:
+    cnt = int(r["sample_count"] or 0)
+    if cnt <= 0:
+        return None
+    gpu_h = min(1.0, cnt * sample_hours)
+    avg_util = round(float(r["util_sum"] or 0.0) / cnt, 1)
+    avg_vram = float(r["vram_sum"] or 0.0) / cnt
+    hid = r["host_id"]
+    dt = datetime.datetime.fromtimestamp(r["bucket_hour"])
+    return {
+        "bucket_hour": r["bucket_hour"],
+        "date": dt.strftime("%Y-%m-%d"),
+        "hour": dt.hour,
+        "weekday": dt.weekday(),
+        "host_id": hid,
+        "host_name": host_map.get(hid, f"#{hid}"),
+        "gpu_index": r["gpu_index"],
+        "gpu_model": r["gpu_model"] or "GPU",
+        "username": r["username"],
+        "gpu_hours": round(gpu_h, 2),
+        "raw_gpu_hours": gpu_h,
+        "avg_util": avg_util,
+        "avg_vram": round(avg_vram),
+    }
+
+
 @router.get("/history")
 def admin_usage_history(
     days: int = Query(14, ge=1, le=90),
@@ -361,18 +395,24 @@ def admin_usage_history(
     admin: dict = Depends(require_admin),
 ):
     """管理员历史使用日历：GPU·小时排行、每日热力日历、时段分布、逐日明细。"""
-    now = time.time()
-    since = int((now - days * 86400) // 3600) * 3600
+    start_date, end_date, since = _local_day_bounds(days)
     conn = get_conn()
     host_map = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM hosts").fetchall()}
     sample_hours = float(settings.collect_interval) / 3600.0
+
+    first_row = conn.execute("SELECT MIN(bucket_hour) AS mn FROM gpu_usage_hourly").fetchone()
+    first_record_date = (
+        datetime.datetime.fromtimestamp(first_row["mn"]).strftime("%Y-%m-%d")
+        if first_row and first_row["mn"] is not None
+        else None
+    )
 
     sql = "SELECT * FROM gpu_usage_hourly WHERE bucket_hour >= ?"
     params: list[Any] = [since]
     if host_id is not None:
         sql += " AND host_id = ?"
         params.append(host_id)
-    sql += " ORDER BY bucket_hour ASC"
+    sql += " ORDER BY bucket_hour DESC, host_id ASC, gpu_index ASC"
     rows = conn.execute(sql, params).fetchall()
 
     by_user: dict[str, dict[str, Any]] = {}
@@ -382,21 +422,18 @@ def admin_usage_history(
     hourly_entries: list[dict[str, Any]] = []
 
     for r in rows:
-        cnt = int(r["sample_count"] or 0)
-        if cnt <= 0:
+        item = _row_to_hourly_entry(r, host_map, sample_hours)
+        if item is None:
             continue
-        # 每个小时桶内单卡单用户最多计 1.0 GPU-hour
-        gpu_h = min(1.0, cnt * sample_hours)
-        avg_util = round(float(r["util_sum"] or 0.0) / cnt, 1)
-        avg_vram = float(r["vram_sum"] or 0.0) / cnt
-        uname = r["username"]
-        hid = r["host_id"]
-        hname = host_map.get(hid, f"#{hid}")
-        model = r["gpu_model"] or "GPU"
+        gpu_h = item["raw_gpu_hours"]
+        avg_util = item["avg_util"]
+        uname = item["username"]
+        hid = item["host_id"]
+        hname = item["host_name"]
+        model = item["gpu_model"]
+        day_str = item["date"]
 
-        dt = datetime.datetime.fromtimestamp(r["bucket_hour"])
-        day_str = dt.strftime("%Y-%m-%d")
-        weekday_hour[dt.weekday()][dt.hour] += gpu_h
+        weekday_hour[item["weekday"]][item["hour"]] += gpu_h
 
         u = by_user.setdefault(uname, {
             "username": uname,
@@ -417,7 +454,6 @@ def admin_usage_history(
             "gpu_hours": 0.0,
             "users": {},
             "hosts": {},
-            "records": [],
         })
         d["gpu_hours"] += gpu_h
         d["users"][uname] = round(d["users"].get(uname, 0.0) + gpu_h, 2)
@@ -428,17 +464,17 @@ def admin_usage_history(
         hstat["users"].add(uname)
 
         hourly_entries.append({
-            "bucket_hour": r["bucket_hour"],
+            "bucket_hour": item["bucket_hour"],
             "date": day_str,
-            "hour": dt.hour,
+            "hour": item["hour"],
             "host_id": hid,
             "host_name": hname,
-            "gpu_index": r["gpu_index"],
+            "gpu_index": item["gpu_index"],
             "gpu_model": model,
             "username": uname,
-            "gpu_hours": round(gpu_h, 2),
+            "gpu_hours": item["gpu_hours"],
             "avg_util": avg_util,
-            "avg_vram": round(avg_vram),
+            "avg_vram": item["avg_vram"],
         })
 
     users_rank = sorted(
@@ -456,19 +492,20 @@ def admin_usage_history(
         key=lambda x: -x["gpu_hours"],
     )
 
-    daily = sorted(
-        [
-            {
-                "date": d["date"],
-                "gpu_hours": round(d["gpu_hours"], 2),
-                "user_count": len(d["users"]),
-                "users": d["users"],
-                "hosts": d["hosts"],
-            }
-            for d in by_day.values()
-        ],
-        key=lambda x: x["date"],
-    )
+    # 按完整自然日序列补齐每日数组，切换 1/3/7/14/30/90 天时趋势柱图横轴直观反映所选时间跨度
+    daily: list[dict[str, Any]] = []
+    cur_d = start_date
+    while cur_d <= end_date:
+        ds = cur_d.strftime("%Y-%m-%d")
+        d = by_day.get(ds)
+        daily.append({
+            "date": ds,
+            "gpu_hours": round(d["gpu_hours"], 2) if d else 0.0,
+            "user_count": len(d["users"]) if d else 0,
+            "users": d["users"] if d else {},
+            "hosts": d["hosts"] if d else {},
+        })
+        cur_d += datetime.timedelta(days=1)
 
     hosts_summary = sorted(
         [
@@ -483,19 +520,100 @@ def admin_usage_history(
         key=lambda x: x["host_name"],
     )
 
-    # 7x24 热力矩阵：[hour, weekday, gpu_hours]
     heatmap = [
         [hr, wd, round(weekday_hour[wd][hr], 2)]
         for wd in range(7)
         for hr in range(24)
     ]
 
+    detail_slice = hourly_entries[:500]
     return {
         "days": days,
+        "range_start": start_date.strftime("%Y-%m-%d"),
+        "range_end": end_date.strftime("%Y-%m-%d"),
+        "first_record_date": first_record_date,
+        "recorded_days": len(by_day),
         "total_gpu_hours": round(sum(u["gpu_hours"] for u in users_rank), 2),
+        "total_records": len(hourly_entries),
         "users_rank": users_rank,
         "daily": daily,
         "hosts_summary": hosts_summary,
         "heatmap": heatmap,
-        "recent_hours": hourly_entries[-500:],
+        "hourly_detail": detail_slice,
+        "recent_hours": detail_slice,
+    }
+
+
+@router.get("/history/detail")
+def admin_usage_history_detail(
+    date: Optional[str] = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
+    days: int = Query(30, ge=1, le=90),
+    host_id: Optional[int] = Query(None),
+    username: Optional[str] = Query(None),
+    limit: int = Query(500, ge=1, le=2000),
+    admin: dict = Depends(require_admin),
+):
+    """按日期 / 节点 / 成员查询管理员历史逐小时用卡明细（支持任意历史日期完整查询）。"""
+    conn = get_conn()
+    host_map = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM hosts").fetchall()}
+    sample_hours = float(settings.collect_interval) / 3600.0
+
+    sql = "SELECT * FROM gpu_usage_hourly WHERE 1=1"
+    params: list[Any] = []
+    if date:
+        try:
+            d_obj = datetime.date.fromisoformat(date)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="日期格式错误") from exc
+        start_ts = int(datetime.datetime.combine(d_obj, datetime.time.min).timestamp())
+        end_ts = start_ts + 86400
+        sql += " AND bucket_hour >= ? AND bucket_hour < ?"
+        params.extend([start_ts, end_ts])
+    else:
+        _, _, since = _local_day_bounds(days)
+        sql += " AND bucket_hour >= ?"
+        params.append(since)
+
+    if host_id is not None:
+        sql += " AND host_id = ?"
+        params.append(host_id)
+    if username:
+        sql += " AND username = ?"
+        params.append(username.strip())
+
+    sql += " ORDER BY bucket_hour DESC, host_id ASC, gpu_index ASC LIMIT ?"
+    params.append(limit)
+    rows = conn.execute(sql, params).fetchall()
+
+    items: list[dict[str, Any]] = []
+    by_user: dict[str, float] = {}
+    for r in rows:
+        item = _row_to_hourly_entry(r, host_map, sample_hours)
+        if item is None:
+            continue
+        by_user[item["username"]] = round(by_user.get(item["username"], 0.0) + item["raw_gpu_hours"], 2)
+        items.append({
+            "bucket_hour": item["bucket_hour"],
+            "date": item["date"],
+            "hour": item["hour"],
+            "host_id": item["host_id"],
+            "host_name": item["host_name"],
+            "gpu_index": item["gpu_index"],
+            "gpu_model": item["gpu_model"],
+            "username": item["username"],
+            "gpu_hours": item["gpu_hours"],
+            "avg_util": item["avg_util"],
+            "avg_vram": item["avg_vram"],
+        })
+
+    user_summary = [
+        {"username": k, "gpu_hours": v}
+        for k, v in sorted(by_user.items(), key=lambda kv: -kv[1])
+    ]
+    return {
+        "date": date,
+        "count": len(items),
+        "total_gpu_hours": round(sum(by_user.values()), 2),
+        "user_summary": user_summary,
+        "items": items,
     }

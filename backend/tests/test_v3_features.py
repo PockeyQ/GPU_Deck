@@ -62,12 +62,22 @@ def test_calendar_reservations_conflicts_and_admin_history(client, auth, host_id
     assert upd.status_code == 200
     assert client.post(f"/api/calendar/reservations/{rid}/release", headers=auth).status_code == 200
 
-    # 管理员历史日历统计
+    # 管理员历史日历统计（验证自然日补齐与明细字段）
     hist = client.get("/api/calendar/history?days=7", headers=auth)
     assert hist.status_code == 200, hist.text
     body = hist.json()
     assert body["total_gpu_hours"] > 0
+    assert len(body["daily"]) == 7
+    assert body["first_record_date"] is not None
+    assert len(body["hourly_detail"]) >= 1
     assert any(u["username"] == "alice" for u in body["users_rank"])
+
+    hist14 = client.get("/api/calendar/history?days=14", headers=auth).json()
+    assert len(hist14["daily"]) == 14
+
+    today_str = body["range_end"]
+    det = client.get(f"/api/calendar/history/detail?date={today_str}&username=alice", headers=auth)
+    assert det.status_code == 200 and len(det.json()["items"]) >= 1
 
 
 def test_agent_login_pat_recommend_and_reserve(client, auth, host_id):
